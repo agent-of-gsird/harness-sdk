@@ -40,6 +40,9 @@ from strands.middleware import ExecuteToolStage, InvokeModelStage
 from strands.models.bedrock import DEFAULT_BEDROCK_MODEL_ID, BedrockModel
 from strands.models.routing import ModelRouter
 from strands.session.repository_session_manager import RepositorySessionManager
+from strands.session.session_manager import SessionManager
+from strands.session.snapshot_session_manager import SnapshotSessionManager
+from strands.storage import LocalFileStorage
 from strands.telemetry.tracer import Tracer, serialize
 from strands.tools.executors import ConcurrentToolExecutor, SequentialToolExecutor
 from strands.types._events import EventLoopStopEvent, ModelStreamEvent
@@ -2060,6 +2063,96 @@ def test_session_id_delegates_to_session_manager():
     agent = Agent(model=MockedModelProvider([]), session_manager=session_manager)
 
     assert agent.session_id == "my-session"
+
+
+class _DirectSessionManager(SessionManager):
+    def initialize(self, agent, **kwargs):
+        pass
+
+    def append_message(self, message, agent, **kwargs):
+        pass
+
+    def sync_agent(self, agent, **kwargs):
+        pass
+
+    def redact_latest_message(self, redact_message, agent, **kwargs):
+        pass
+
+
+class _DrainingSessionManager(_DirectSessionManager):
+    """Truthy when the agent registers it, falsy once a sync has drained it."""
+
+    session_id = "custom"
+
+    def __init__(self):
+        self.pending = ["initial"]
+
+    def __len__(self):
+        return len(self.pending)
+
+    def sync_agent(self, agent, **kwargs):
+        self.pending.clear()
+
+
+def test_session_manager_returns_the_attached_manager(tmp_path):
+    snapshot_manager = SnapshotSessionManager("my-session", storage=LocalFileStorage(str(tmp_path)))
+    repository_manager = RepositorySessionManager(session_id="my-session", session_repository=MockedSessionRepository())
+
+    managers = [snapshot_manager, repository_manager, _DirectSessionManager()]
+    agents = [Agent(model=MockedModelProvider([]), session_manager=manager) for manager in managers]
+    for agent, manager in zip(agents, managers, strict=True):
+        assert agent.session_manager is manager
+    for agent in agents[:2]:
+        assert agent.session_manager.session_id == agent.session_id
+
+    draining_manager = _DrainingSessionManager()
+    agent = Agent(
+        model=MockedModelProvider([{"role": "assistant", "content": [{"text": "hi"}]}]),
+        session_manager=draining_manager,
+        callback_handler=None,
+    )
+    assert agent.session_manager is draining_manager
+    agent("hello")
+    assert len(draining_manager) == 0
+    assert agent.session_manager is draining_manager
+
+    assert Agent(model=MockedModelProvider([])).session_manager is None
+
+
+def test_session_manager_is_read_only():
+    manager = RepositorySessionManager(session_id="my-session", session_repository=MockedSessionRepository())
+    other_manager = RepositorySessionManager(session_id="other", session_repository=MockedSessionRepository())
+    agent = Agent(model=MockedModelProvider([]), session_manager=manager)
+
+    with pytest.raises(AttributeError):
+        agent.session_manager = other_manager
+
+    assert agent.session_manager is manager
+
+
+@pytest.mark.asyncio
+async def test_session_manager_handle_saves_the_session_the_agent_restores(tmp_path):
+    def open_session(session_id):
+        return Agent(
+            model=MockedModelProvider([{"role": "assistant", "content": [{"text": "hi"}]}]),
+            session_manager=SnapshotSessionManager(
+                session_id, storage=LocalFileStorage(str(tmp_path)), save_latest_on="trigger"
+            ),
+            callback_handler=None,
+        )
+
+    unsaved_agent = open_session("s-unsaved")
+    await unsaved_agent.invoke_async("hello")
+    assert open_session("s-unsaved").messages == []
+
+    agent = open_session("s-1")
+    await agent.invoke_async("hello")
+    await agent.session_manager.save_snapshot(agent, is_latest=True)
+
+    tru_messages = open_session("s-1").messages
+    exp_messages = agent.messages
+    assert tru_messages == exp_messages
+    assert [message["role"] for message in tru_messages] == ["user", "assistant"]
 
 
 def test_metadata_carries_session_id_with_manager():
