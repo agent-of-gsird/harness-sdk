@@ -1,12 +1,16 @@
 import inspect
 import logging
 import math
+import re
 import sys
+from copy import deepcopy
+from itertools import permutations
 from pathlib import Path
 from types import ModuleType
 from typing import get_args
 
 import pytest
+from strands import context_manager as sdk_context_manager
 
 from strands_harness import (
     DEFAULT_HARNESS_AGENT_CONFIG,
@@ -337,6 +341,178 @@ def test_config_context_manager_passes_through_and_maps_off(value, expected, tmp
 def test_config_rejects_malformed_context_manager(value, message):
     with pytest.raises(ValueError, match=message):
         normalize_harness_agent_config({"contextManager": value})
+
+
+# SDK preset registries without and with deferred tool loading, patched in so no test depends on the installed one.
+_FOUR_PRESETS = ("proactive_summarization", "large_tool_offloading", "overflow_protection", "stale_tool_cleanup")
+_FIVE_PRESETS = (*_FOUR_PRESETS, "deferred_tool_loading")
+_SDK_SUPPORT_ERROR = r"deferredToolLoading.*Python SDK"
+
+
+def _patch_presets(monkeypatch, names):
+    monkeypatch.setattr(sdk_context_manager, "STRATEGY_PRESET_NAMES", names)
+
+
+def _load_context_manager(value):
+    return harness_agent_kwargs_from_config(normalize_harness_agent_config({"contextManager": value}))[
+        "context_manager"
+    ]
+
+
+def _load_outcome(strategies):
+    """The loaded strategies, or a string for what loading raised, so one comparison covers many selections."""
+    try:
+        return _load_context_manager({"strategies": strategies})["strategies"]
+    except Exception as error:
+        is_support_error = isinstance(error, ValueError) and re.search(_SDK_SUPPORT_ERROR, str(error))
+        return _SDK_SUPPORT_ERROR if is_support_error else repr(error)
+
+
+def _mismatches(cases):
+    outcomes = [(strategies, _load_outcome(strategies), expected) for strategies, expected in cases]
+    return [f"{strategies} gave {outcome}" for strategies, outcome, expected in outcomes if outcome != expected]
+
+
+def test_config_maps_portable_strategy_names(tmp_path):
+    context_manager = {
+        "strategies": ["proactiveSummarization", "largeToolOffloading", "overflowProtection", "staleToolCleanup"],
+        "archive": {"retrieval_tool": False},
+    }
+    value = {"contextManager": context_manager, "agentConfig": {"max_parallel_tools": 2}}
+    original = deepcopy(value)
+
+    config = normalize_harness_agent_config(value)
+    assert config == {**DEFAULT_HARNESS_AGENT_CONFIG, **original}
+
+    kwargs = harness_agent_kwargs_from_config(config, tmp_path)
+
+    assert kwargs == {
+        "name": "Strands harness",
+        "model": DEFAULT_HARNESS_AGENT_CONFIG["model"],
+        "effort": "auto",
+        "context_manager": {
+            "strategies": [
+                "proactive_summarization",
+                "large_tool_offloading",
+                "overflow_protection",
+                "stale_tool_cleanup",
+            ],
+            "archive": {"retrieval_tool": False},
+        },
+        "session": True,
+        "skills": True,
+        "memory": True,
+        "max_parallel_tools": 2,
+    }
+    sdk_context_manager.ContextManager(**kwargs["context_manager"])
+    assert value == original
+    assert config == {**DEFAULT_HARNESS_AGENT_CONFIG, **original}
+
+
+def test_config_reports_deferred_loading_sdk_support(tmp_path, monkeypatch):
+    marker = tmp_path / "imported"
+    (tmp_path / "tool.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise AssertionError('project module imported')\n"
+    )
+    deferred = {**DEFAULT_HARNESS_AGENT_CONFIG, "contextManager": {"strategies": ["deferredToolLoading"]}}
+    deferred_with_tool = {**deferred, "tools": [{"kind": "tool", "module": "./tool.py"}]}
+    assert normalize_harness_agent_config(deferred) == deferred
+    assert normalize_harness_agent_config(deferred_with_tool) == deferred_with_tool
+
+    _patch_presets(monkeypatch, _FOUR_PRESETS)
+    with pytest.raises(ValueError, match=_SDK_SUPPORT_ERROR):
+        harness_agent_kwargs_from_config(deferred_with_tool, tmp_path)
+    assert not marker.exists()
+
+    _patch_presets(monkeypatch, _FIVE_PRESETS)
+    kwargs = harness_agent_kwargs_from_config(deferred, tmp_path)
+    assert kwargs["context_manager"] == {"strategies": ["deferred_tool_loading"]}
+
+
+def test_config_portable_preset_conversion_preserves_order(monkeypatch):
+    native_names = {
+        "proactiveSummarization": "proactive_summarization",
+        "largeToolOffloading": "large_tool_offloading",
+        "overflowProtection": "overflow_protection",
+        "staleToolCleanup": "stale_tool_cleanup",
+        "deferredToolLoading": "deferred_tool_loading",
+    }
+    entries = [*native_names, *native_names.values(), 3, None]
+    selections = [
+        *(selection for length in (1, 2, 3) for selection in permutations(entries, length)),
+        *(selection for length in (4, 5) for selection in permutations(native_names, length)),
+    ]
+
+    for presets in (_FOUR_PRESETS, _FIVE_PRESETS):
+        _patch_presets(monkeypatch, presets)
+        for selection in selections:
+            value = {"strategies": list(selection), "archive": False}
+            if "deferredToolLoading" in selection and presets == _FOUR_PRESETS:
+                with pytest.raises(ValueError, match=_SDK_SUPPORT_ERROR):
+                    _load_context_manager(value)
+                continue
+            expected = {"strategies": [native_names.get(entry, entry) for entry in selection], "archive": False}
+            converted = _load_context_manager(value)
+            assert converted == expected
+            assert _load_context_manager(converted) == expected
+            if set(expected["strategies"]) <= set(_FOUR_PRESETS):
+                sdk_context_manager.ContextManager(**converted)
+
+
+def test_config_keeps_empty_and_null_strategies():
+    assert _load_context_manager({"strategies": ["largeToolOffloading"]}) == {"strategies": ["large_tool_offloading"]}
+
+    empty = _load_context_manager({"strategies": []})
+    null = _load_context_manager({"strategies": None})
+    absent = _load_context_manager({"archive": False})
+    assert [empty, null, absent] == [{"strategies": []}, {"strategies": None}, {"archive": False}]
+
+    def pipeline(manager):
+        return [strategy.name for strategy in manager._strategies]
+
+    # The SDK appends its emergency truncation to every pipeline, so it alone means no user strategies.
+    assert pipeline(sdk_context_manager.ContextManager(**empty)) == ["offload:emergency-truncate"]
+    assert pipeline(sdk_context_manager.ContextManager(**null)) == pipeline(sdk_context_manager.ContextManager())
+
+
+def test_config_passes_native_deferred_name_through(monkeypatch):
+    portable, native = "deferredToolLoading", "deferred_tool_loading"
+    cases = {
+        "four presets": (_FOUR_PRESETS, [([native], [native]), ([portable], _SDK_SUPPORT_ERROR)]),
+        "five presets": (_FIVE_PRESETS, [([native], [native]), ([portable, native], [native, native])]),
+    }
+
+    failures = []
+    for state, (presets, selections) in cases.items():
+        _patch_presets(monkeypatch, presets)
+        failures.extend(f"{state}: {mismatch}" for mismatch in _mismatches(selections))
+
+    assert failures == []
+
+
+def test_config_translates_only_known_strings_in_a_list(monkeypatch):
+    cases = [
+        (["largeToolOffloading", "futurePreset"], ["large_tool_offloading", "futurePreset"]),
+        (["largeToolOffloading", "ProactiveSummarization"], ["large_tool_offloading", "ProactiveSummarization"]),
+        ("largeToolOffloading", "largeToolOffloading"),
+        ({"a": 1}, {"a": 1}),
+        ({"largeToolOffloading": False}, {"largeToolOffloading": False}),
+        (3, 3),
+        ([{"x": 1}, "largeToolOffloading"], [{"x": 1}, "large_tool_offloading"]),
+        ([["largeToolOffloading"]], [["largeToolOffloading"]]),
+    ]
+    nested = ["largeToolOffloading", ["largeToolOffloading"], {"name": "deferredToolLoading"}]
+    nested_expected = ["large_tool_offloading", ["largeToolOffloading"], {"name": "deferredToolLoading"}]
+
+    failures = _mismatches(cases)
+    _patch_presets(monkeypatch, _FOUR_PRESETS)
+    failures.extend(_mismatches([(nested, nested_expected)]))
+
+    assert failures == []
+
+    unknown = _load_context_manager({"strategies": ["largeToolOffloading", "ProactiveSummarization"]})
+    with pytest.raises(ValueError, match='Unknown strategy preset: "ProactiveSummarization"'):
+        sdk_context_manager.ContextManager(**unknown)
 
 
 @pytest.mark.parametrize(
